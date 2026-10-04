@@ -109,6 +109,46 @@ class TestDataProcessor(unittest.TestCase):
         self.assertEqual(len(filtered_df), 1)
         self.assertEqual(filtered_df.iloc[0]["tau"], 0.1)
 
+    def test_arbitrage_filtering_multi_group_and_tied_tau(self):
+        """Regression test for the vectorized single-pass calendar-spread check
+        (replaced a per-group pandas .groupby() loop): must still (a) reset the
+        running total-variance baseline at each (option_type, strike) boundary,
+        and (b) treat a tied tau (two contracts at the same expiry) as not
+        forming a calendar spread, exempting it from the monotonicity check,
+        exactly like the original implementation."""
+        data = {
+            "timestamp": ["2026-05-24T16:00:00"] * 5,
+            "spot_price": [100.0] * 5,
+            # Group A (call, strike=100): violation at tau=0.2 (0.008 < 0.009)
+            # Group B (call, strike=110): tied tau=0.1 rows (both kept, tie exempt),
+            #   then a legitimate increase at tau=0.2 -- must NOT inherit group A's
+            #   last_valid_tv, proving the running baseline resets per group.
+            "strike": [100.0, 100.0, 110.0, 110.0, 110.0],
+            "expiry": ["2026-06-01", "2026-07-01", "2026-06-01", "2026-06-01", "2026-07-01"],
+            "option_type": ["call"] * 5,
+            "impliedVolatility": [0.30, 0.20, 0.10, 0.10, 0.20],
+            "bid": [2.0, 2.2, 1.0, 1.0, 1.5],
+            "ask": [2.1, 2.3, 1.1, 1.1, 1.6],
+            "volume": [10, 20, 5, 5, 5],
+            "openInterest": [100, 200, 50, 50, 50],
+            "tau": [0.1, 0.2, 0.1, 0.1, 0.2],
+            "kappa": [0.0, 0.0, 0.1, 0.1, 0.1],
+        }
+        df = pd.DataFrame(data)
+
+        filtered_df = apply_arbitrage_filters(df, volume_filter=True)
+
+        # Group A: only tau=0.1 survives (as in the original single-group test).
+        group_a = filtered_df[filtered_df["strike"] == 100.0]
+        self.assertEqual(len(group_a), 1)
+        self.assertEqual(group_a.iloc[0]["tau"], 0.1)
+
+        # Group B: all three rows survive -- the tied pair is exempt, and the
+        # tau=0.2 row (tv=0.04*0.2=0.008) is compared against group B's own
+        # baseline (0.10^2*0.1=0.001), not group A's last_valid_tv (0.009).
+        group_b = filtered_df[filtered_df["strike"] == 110.0]
+        self.assertEqual(len(group_b), 3)
+
     def test_rbf_interpolation(self):
         """Test RBF grid interpolation output dimensions and boundary bounds."""
         # Create scattered coordinates

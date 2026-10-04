@@ -18,7 +18,9 @@ class SmoothnessRegularizedLoss(nn.Module):
         lambda_calendar: float = 0.0,
         lambda_butterfly: float = 0.0,
         lambda_residual_mean: float = 0.0,
-        grid_taus: np.ndarray = None
+        grid_taus: np.ndarray = None,
+        norm_mean: float = 0.0,
+        norm_std: float = 1.0
     ):
         super().__init__()
         self.lambda_strike = lambda_strike
@@ -26,6 +28,10 @@ class SmoothnessRegularizedLoss(nn.Module):
         self.lambda_calendar = lambda_calendar
         self.lambda_butterfly = lambda_butterfly
         self.lambda_residual_mean = lambda_residual_mean
+        # Predictions are z-scored by the trainer; the calendar constraint is only
+        # meaningful on raw implied vol, so we need the scaling to undo it.
+        self.norm_mean = float(norm_mean)
+        self.norm_std = float(norm_std)
         
         # Keep grid taus as a tensor for calendar spread penalty calculation
         taus = grid_taus if grid_taus is not None else DEFAULT_GRID_TAUS
@@ -62,7 +68,10 @@ class SmoothnessRegularizedLoss(nn.Module):
             # Total variance w = IV^2 * tau
             # self.grid_taus_tensor shape is (7,) -> Reshape to (1, 1, 7, 1) matching dim=-2
             taus = self.grid_taus_tensor.view(1, 1, -1, 1)
-            w = (y_pred ** 2) * taus
+            # Denormalize first: squaring z-scored values (which can be negative)
+            # does not give total variance and would not enforce the constraint.
+            iv_pred = y_pred * self.norm_std + self.norm_mean
+            w = (iv_pred ** 2) * taus
             # w must be non-decreasing in tau: w_j <= w_{j+1} along dim=-2
             # Penalty if w_j > w_{j+1} -> (w_j - w_{j+1}) > 0
             w_diff = w[:, :, :-1, :] - w[:, :, 1:, :]

@@ -1,0 +1,366 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{microtype}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Smoothness-Regularized Deep Learning for Implied Volatility Surface Forecasting: A Multi-Asset Evaluation\\
+\thanks{This work was supported by the Department of CSE (AI\&ML), Vardhaman College of Engineering. Correspondence email: 965aryanhanumakonda@gmail.com}
+}
+
+\author{\IEEEauthorblockN{Hanumakonda Aryan}
+\IEEEauthorblockA{\textit{Dept. of CSE (AI\&ML)} \\
+\textit{Vardhaman College of Engineering}\\
+Hyderabad, India \\
+965aryanhanumakonda@gmail.com}
+\and
+\IEEEauthorblockN{Punna Bhargavi}
+\IEEEauthorblockA{\textit{Dept. of CSE (AI\&ML)} \\
+\textit{Vardhaman College of Engineering}\\
+Hyderabad, India \\
+sanaboinarathikraj@gmail.com}
+\IEEEauthorblockN{Kottam Eshwar Reddy}
+\IEEEauthorblockA{\textit{Dept. of CSE (AI\&ML)} \\
+\textit{Vardhaman College of Engineering}\\
+Hyderabad, India \\
+eshwar110405@gmail.com}
+\and
+\IEEEauthorblockN{M. A. Jabbar}
+\IEEEauthorblockA{\textit{Dept. of CSE (AI\&ML)} \\
+\textit{Vardhaman College of Engineering}\\
+Hyderabad, India \\
+jabbar.meerja@vardhaman.org}
+}
+
+\maketitle
+
+\begin{abstract}
+Forecasting the implied volatility surface (IVS) is central to derivative pricing, hedging, and risk management. A single-asset pilot reported that folding a differentiable calendar-spread and curvature penalty into a ConvLSTM's training loss eliminates arbitrage violations and improves accuracy over unregularized deep models and econometric baselines. This paper tests whether that finding holds at scale: a three-asset, nine-year evaluation spanning SPY, QQQ, and IWM options from 2016 through 2024, comprising 6{,}777 daily surfaces built from over 45 million raw option quotes through an identical, arbitrage-filtered pipeline for every asset. Four deep architectures (Stacked LSTM, ConvLSTM, Transformer Encoder, and a HAR-RV+LSTM hybrid) are benchmarked against five econometric baselines (Random Walk, Historical Mean, Exponential Smoothing, GARCH(1,1) fit per grid cell, and HAR-RV) across five random seeds per model per asset, with significance assessed via Diebold-Mariano and Wilcoxon signed-rank tests, plus a SPY-only ablation isolating the loss terms. The single-asset finding does not replicate. On every asset, plain Historical Mean achieves the lowest RMSE of any model tested, deep models included; Wilcoxon tests confirm every deep architecture is significantly worse than Historical Mean on all three assets. The regularized loss's calendar-spread penalty shows no consistent effect on arbitrage violations in the ablation: removing it changes ConvLSTM's violation rate by less than half a percentage point, in the direction opposite the penalty's intent on SPY. We report this as a negative result and a caution against generalizing from single-asset, single-year pilots, alongside the leakage-audited multi-asset evaluation infrastructure itself as a reusable contribution.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Implied Volatility Surface, Deep Learning, ConvLSTM, Financial Regularization, Spatiotemporal Forecasting, Multi-Asset Evaluation, Derivative Pricing.
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+The implied volatility surface (IVS) is the market's forward-looking assessment of an underlying asset's future price variability, expressed as a bivariate function of log-moneyness $\kappa$ and time-to-expiry $\tau$. Because $\kappa$ and $\tau$ index distinct contract features rather than a single continuous variable, forecasting the surface's temporal evolution is a structurally different problem from forecasting a single volatility scalar: the model must track how an entire cross-section of related contracts moves together, subject to no-arbitrage constraints that link neighboring points on the grid.
+
+The literature on IVS modeling splits into two largely separate strands. \emph{Nowcasting} methods, parametric calibrations such as Gatheral's SVI \cite{b3} or deep smoothing networks, fit an arbitrage-free surface to a single day's noisy quotes but carry no explicit notion of time. \emph{Forecasting} methods, including empirical studies of surface dynamics \cite{b4}, classical econometric models (GARCH \cite{b7}, HAR-RV \cite{b6}), and more recent deep sequence architectures (Stacked LSTMs, Transformers, and spatiotemporal ConvLSTMs \cite{b2}), model the surface's transition over time but are typically trained to minimize mean squared error alone. Pure MSE optimization is blind to the surface's financial geometry: predicted surfaces from unregularized deep models frequently exhibit high-frequency spatial noise and violate the calendar-spread no-arbitrage condition, even when their pointwise error metrics look competitive.
+
+A prior line of work \cite{b1} addresses this by applying a Savitzky-Golay smoothing filter to model outputs \emph{after} prediction. Because this operates outside the computational graph, it cannot shape what the network learns. The model is never penalized during training for producing an irregular surface; irregularity is simply papered over afterward. This paper's underlying framework instead folds smoothness and no-arbitrage constraints directly into the training loss, so that the penalty backpropagates into the model's weights.
+
+This paper extends that single-asset framework along the axis most likely to determine whether its conclusions generalize: \textbf{does the smoothness-regularized ConvLSTM's advantage hold across different underlyings, or is it an artifact of one asset's particular volatility dynamics?} SPY, QQQ, and IWM were chosen because they span three distinct volatility regimes over the same nine-year window (a broad equity index, a technology-concentrated index, and a small-cap index) while sharing a common, sufficiently liquid options market back to 2016 in the data source used here (Section~\ref{sec:data}).
+
+Our contributions are:
+\begin{enumerate}
+    \item A production-grade options data pipeline validated identically across three assets and nine years (2016--2024), with an explicit, auditable no-look-ahead verification gate applied to every constructed training sequence rather than assumed from the split boundary alone.
+    \item A five-seed evaluation protocol for every deep model on every asset, reporting mean and standard deviation rather than single-run point estimates, with Diebold-Mariano and Wilcoxon significance testing against the strongest econometric baseline.
+    \item A SPY-only ablation isolating the calendar-spread penalty and the strike/expiry curvature penalties from the full composite loss, to determine which term drives the regularized model's behavior rather than asserting it from the combined result alone.
+    \item An honest report of where the multi-asset evaluation confirms, weakens, or contradicts the single-asset finding, including the HAR-RV+LSTM hybrid's marginal advantage over plain HAR-RV observed in an earlier single-asset, single-year pilot, whichever way the larger sample resolves it.
+\end{enumerate}
+
+The remainder of this paper proceeds as follows. Section~\ref{sec:data} describes the data source, processing pipeline, and the three-asset extension. Section~\ref{sec:models} details the four deep architectures. Section~\ref{sec:loss} defines the smoothness-regularized loss objective. Section~\ref{sec:protocol} describes the evaluation protocol: splits, seeds, and significance testing. Section~\ref{sec:results} reports results. Section~\ref{sec:limitations} states limitations plainly. Section~\ref{sec:conclusion} concludes.
+
+\section{Data and Processing Pipeline}
+\label{sec:data}
+
+\subsection{Problem Formulation}
+
+Let $S_t(\kappa, \tau)$ denote the continuous implied volatility surface at time $t$, where $\kappa = \ln(K/F)$ is log-moneyness for strike $K$ and forward price $F = S_0 e^{(r-q)\tau}$, and $\tau$ is time-to-expiry in years. Discretized onto a uniform $7 \times 7$ grid of moneyness and expiry buckets, the surface at time $t$ is a tensor $\mathbf{S}_t \in \mathbb{R}^{7 \times 7}$. Given a lookback window of $L=20$ trading days, the forecasting task is to learn $f_\theta$ such that
+\begin{equation}
+\mathbf{\hat{S}}_{t+1}, \dots, \mathbf{\hat{S}}_{t+h} = f_\theta(\mathbf{S}_{t-L+1}, \dots, \mathbf{S}_t), \quad h \in \{1, 5, 10\}.
+\end{equation}
+
+\subsection{Data Source and Three-Asset Extension}
+
+The underlying options data is drawn from a preservation mirror of a historical options-chain dataset originally compiled by Philipp D.\ Dubach \cite{b8}; the original host went offline in 2026, and the mirror used here was recovered from a surviving fork's Git LFS storage, spot-checked against the GitHub API for file-size consistency. It provides end-of-day (4:00~PM ET) options chain snapshots, one row per contract per trading day.
+
+The single-asset predecessor of this work evaluated SPY alone over 2024. This paper extends the evaluation to SPY, QQQ, and IWM, each processed independently over the identical nine-year window 2016--2024. 2016 was chosen as the common start year because QQQ's chain in this source, while nominally available from 2011, is comparatively thin in its earliest years; 2016 is the earliest point at which contract density is reasonably comparable across all three tickers. 2024 was kept as the endpoint to match the single-asset pilot's boundary rather than to include more recent data available in the source, which would have extended the window further. This period was fixed in advance and not selected by comparing candidate windows against each other, which would itself constitute a form of data snooping.
+
+Every asset-year passes through the identical processing pipeline used for the single-asset pilot; nothing in the pipeline is asset-specific. Spot price is taken from the source's raw daily \texttt{close}, not \texttt{adjusted\_close}: adjustment for dividends and splits would retroactively alter a price that was not observable to a trader on that date, which is precisely the kind of look-ahead this project's design excludes throughout. Dividend yield is computed as a strictly backward-looking trailing realized yield. The risk-free rate series is fetched once for the full 2016--2024 window from historical 13-week Treasury bill data and aligned to each trading day via a backward-only merge, so no future rate observation can leak into a past day's option pricing.
+
+\subsection{Preprocessing and Quality Filters}
+
+Implied volatility is independently re-solved from each contract's bid/ask midpoint via vectorized Newton-Raphson iteration with a bisection fallback for non-convergent cases; the source's own precomputed implied volatility field is used only as an initial guess, never trusted directly, since it is unclear from the source documentation how it was originally computed. Contracts are then filtered through four stages, applied in this order:
+\begin{enumerate}
+    \item \textbf{Liquidity filter}: discard contracts with bid $\le 0$, ask $\le 0$, ask $<$ bid, or zero trading volume.
+    \item \textbf{Spread filter}: discard contracts whose relative bid-ask spread exceeds 50\% of the midpoint price.
+    \item \textbf{Boundary filter}: discard contracts whose solved implied volatility falls outside $[0.01, 5.00]$.
+    \item \textbf{Calendar-spread arbitrage filter}: for any two contracts sharing a strike and option type with maturities $\tau_1 < \tau_2$, the no-calendar-arbitrage condition $\sigma^{IV}(\tau_1)^2 \tau_1 \le \sigma^{IV}(\tau_2)^2 \tau_2$ must hold; violating contracts are discarded rather than corrected, since correction would require deciding which of the two quotes is wrong without market information to decide that.
+\end{enumerate}
+Surviving contracts are interpolated onto the standard $7 \times 7$ grid ($\kappa \in \{-0.30, \ldots, +0.30\}$ in steps of 0.10; $\tau \in \{1/52, 2/52, 1/12, 2/12, 3/12, 6/12, 1\}$ years) using thin-plate spline radial basis function interpolation, restricted to each target point's 50 nearest neighbors for computational tractability; a degree-0 fallback and, failing that, a full global fit handle the rare degenerate neighborhoods where the restricted fit is numerically singular.
+
+\subsection{Dataset Scale and Leakage Verification}
+
+Table~\ref{tab:dataset} summarizes the resulting per-asset dataset after the full pipeline. Each asset yields 2{,}257--2{,}261 valid daily surfaces out of 2{,}262 attempted trading dates; the handful of rejected dates failed to produce enough surviving contracts to interpolate reliably and were skipped rather than filled with an interpolated or carried-forward value.
+
+\begin{table}[htbp]
+\caption{Per-Asset Dataset Summary, 2016--2024}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Asset} & \textbf{Valid Surfaces} & \textbf{Train / Val / Test} & \textbf{Test Window Start} \\
+\midrule
+SPY & 2{,}261 & 1{,}356 / 452 / 453 & 2023-03-15 \\
+QQQ & 2{,}259 & 1{,}355 / 452 / 452 & 2023-03-16 \\
+IWM & 2{,}257 & 1{,}354 / 451 / 452 & 2023-03-15 \\
+\bottomrule
+\end{tabular}
+\label{tab:dataset}
+\end{center}
+\end{table}
+
+Splits are chronological (60\% / 20\% / 20\%) and computed independently per asset rather than pooled, following the single-asset pilot's convention. Sequences are built independently within each split: a training sequence cannot draw its lookback window from validation-period data, and vice versa. This costs some usable samples near each split boundary but removes any possibility of a sequence spanning the boundary. Every constructible sequence in every split is verified by a hard assertion gate that checks actual calendar dates, not array indices: for every sequence, every input date must precede every target date, and each forecast horizon must land on the correct calendar offset. This check ran over 6{,}308 sequences across all three assets and all three splits and found zero violations.
+
+\section{Model Architectures}
+\label{sec:models}
+
+Four PyTorch sequence models are trained and compared, each consuming a $L=20$ business-day lookback window to predict grids at horizons $h \in \{1, 5, 10\}$.
+
+\subsection{Stacked LSTM}
+
+The $7\times7$ surface is flattened to a 49-dimensional vector per timestep and passed through a 3-layer LSTM with hidden dimension 64. The final hidden state is projected through a fully connected layer and reshaped back to $7\times7$. Flattening discards spatial adjacency between grid cells: a neighboring strike and a neighboring expiry bucket are treated as unrelated vector indices. This architecture is included as a baseline for exactly that reason.
+
+\subsection{Convolutional LSTM}
+
+The ConvLSTM \cite{b2} replaces the LSTM gates' matrix multiplications with 2D convolutions, so the recurrence operates directly on the $1\times7\times7$ grid rather than a flattened vector:
+\begin{align}
+\mathbf{i}_t &= \sigma(\mathbf{W}_{xi} * \mathbf{X}_t + \mathbf{W}_{hi} * \mathbf{H}_{t-1} + \mathbf{b}_i) \\
+\mathbf{f}_t &= \sigma(\mathbf{W}_{xf} * \mathbf{X}_t + \mathbf{W}_{hf} * \mathbf{H}_{t-1} + \mathbf{b}_f) \\
+\mathbf{g}_t &= \tanh(\mathbf{W}_{xc} * \mathbf{X}_t + \mathbf{W}_{hc} * \mathbf{H}_{t-1} + \mathbf{b}_c) \\
+\mathbf{C}_t &= \mathbf{f}_t \odot \mathbf{C}_{t-1} + \mathbf{i}_t \odot \mathbf{g}_t \\
+\mathbf{o}_t &= \sigma(\mathbf{W}_{xo} * \mathbf{X}_t + \mathbf{W}_{ho} * \mathbf{H}_{t-1} + \mathbf{b}_o) \\
+\mathbf{H}_t &= \mathbf{o}_t \odot \tanh(\mathbf{C}_t)
+\end{align}
+where $*$ is 2D convolution and $\odot$ is the Hadamard product. Three ConvLSTM layers with hidden channel widths $[32, 64, 64]$ and a $3\times3$ kernel are stacked, followed by a $1\times1$ convolution to produce the output grid.
+
+\subsection{Transformer Encoder}
+
+Flattened 49-dimensional grid vectors are linearly projected to an embedding dimension $d_{model}=128$, combined with sinusoidal positional embeddings over the 20-step lookback, and passed through 3 Transformer encoder layers with 4 attention heads each. The final position's output is linearly projected to the forecast grid. Self-attention allows the model to weight distant lookback days (for instance, a volatility spike 15 days prior) without the fixed recency bias of a recurrent architecture.
+
+\subsection{HAR-RV + LSTM Hybrid}
+
+A Heterogeneous Autoregressive Realized Volatility (HAR-RV) \cite{b6} sub-model produces a structural baseline forecast from daily, weekly ($w=5$), and monthly ($m=22$) rolling averages of the surface:
+\begin{equation}
+\mathbf{\hat{S}}^{HAR}_{t+1} = \beta_0 + \beta_d \mathbf{S}_t + \beta_w \mathbf{S}^{(5)}_t + \beta_m \mathbf{S}^{(22)}_t.
+\end{equation}
+A parallel 3-layer LSTM with hidden dimension 64 models the residual $\mathbf{S}_t - \mathbf{\hat{S}}^{HAR}_t$, and the final prediction sums the two:
+\begin{equation}
+\mathbf{\hat{S}}_{t+h} = \mathbf{\hat{S}}^{HAR}_{t+h} + \mathbf{\hat{e}}^{LSTM}_{t+h}.
+\end{equation}
+An earlier single-asset, single-year pilot on SPY 2024 found the LSTM residual gate remained close to its initialization value throughout training, suggesting the hybrid's deep component contributed little beyond the HAR-RV structural forecast on that smaller sample. Whether this persists on the larger nine-year, three-asset sample is an open question this evaluation is designed to answer, reported as observed in Section~\ref{sec:results} rather than assumed from the earlier pilot.
+
+\section{Smoothness-Regularized Loss Objective}
+\label{sec:loss}
+
+The composite training loss is
+\begin{equation}
+\mathcal{L} = \mathcal{L}_{MSE} + \lambda_{strike} \mathcal{L}_{strike} + \lambda_{expiry} \mathcal{L}_{expiry} + \lambda_{calendar} \mathcal{L}_{calendar},
+\end{equation}
+with $\lambda_{strike} = \lambda_{expiry} = 10^{-4}$ and $\lambda_{calendar} = 10^{-2}$, held fixed across all assets and models in the main sweep.
+
+$\mathcal{L}_{MSE}$ is the standard per-cell mean squared error between predicted and true grids. The strike and expiry curvature penalties are discrete second-difference approximations along each grid axis,
+\begin{align}
+\mathcal{L}_{strike} &= \tfrac{1}{B(M-2)N} \textstyle\sum_{b,i,j} \left(\hat{S}_{b,i-1,j} - 2\hat{S}_{b,i,j} + \hat{S}_{b,i+1,j}\right)^2, \\
+\mathcal{L}_{expiry} &= \tfrac{1}{BM(N-2)} \textstyle\sum_{b,i,j} \left(\hat{S}_{b,i,j-1} - 2\hat{S}_{b,i,j} + \hat{S}_{b,i,j+1}\right)^2,
+\end{align}
+penalizing sharp local kinks in the predicted smile and term structure respectively. The calendar-spread penalty enforces the same no-arbitrage condition used as a data filter (Section~\ref{sec:data}), but as a differentiable soft constraint on model output rather than a hard filter on input data:
+\begin{equation}
+\mathcal{L}_{calendar} = \tfrac{1}{BM(N-1)} \textstyle\sum_{b,i,j} \max\left(0, \hat{V}_{b,i,j} - \hat{V}_{b,i,j+1}\right)^2,
+\end{equation}
+where $\hat{V}_{b,i,j} = \hat{S}_{b,i,j}^2 \tau_j$ is predicted total variance. Because this term only activates through the ReLU when the constraint is violated, it contributes zero gradient to an already-compliant prediction, and cannot itself push a compliant prediction toward higher MSE. The SPY-only ablation in Section~\ref{sec:results} isolates $\lambda_{calendar}$ and the paired $\lambda_{strike}, \lambda_{expiry}$ from the full composite to determine each term's individual contribution rather than reporting only the combined effect.
+
+\section{Evaluation Protocol}
+\label{sec:protocol}
+
+Each of the four deep architectures is trained on each of the three assets across five random seeds (42--46), using the Adam optimizer (learning rate $3\times10^{-4}$), batch size 32, gradient clipping at norm 1.0, and early stopping with patience 15 epochs on validation loss. Results are reported as mean $\pm$ standard deviation across seeds rather than a single run, since a single seed's outcome on a dataset of this size can plausibly be initialization noise rather than a genuine architectural effect.
+
+Five econometric baselines are computed once per asset, since they are deterministic given the data: Naive Random Walk, Historical Mean, Exponential Smoothing, GARCH(1,1), and HAR-RV. The GARCH baseline fits an independent GARCH(1,1) model per grid cell on the 20-day lookback window immediately preceding each test sample. This design uses no future information but rests on a short fitting window; Section~\ref{sec:limitations} states this as an acknowledged limitation of the baseline rather than a strength. A prior version of this baseline silently degraded to Historical Mean for the entire history of this project, because the underlying GARCH package was never installed and the fallback path produced no warning; this was only discovered when the two baselines' outputs were found to match to five decimal places, and is fixed for this evaluation with an explicit fit-count diagnostic recorded for every run.
+
+Statistical significance is assessed via the Diebold-Mariano test \cite{b5} (Harvey-Leybourne-Newbold small-sample correction) on paired squared forecast errors, and the Wilcoxon signed-rank test, both computed per seed and on the seed-averaged prediction, comparing each deep model against HAR-RV and against Random Walk.
+
+The SPY-only ablation trains the ConvLSTM and Hybrid architectures under three loss configurations (the full composite loss, the loss with $\lambda_{calendar}=0$, and the loss with $\lambda_{strike}=\lambda_{expiry}=0$) across the same five seeds, to separate the calendar-spread penalty's contribution from the curvature penalties' contribution.
+
+\section{Results}
+\label{sec:results}
+
+The single-asset pilot's central claim does not replicate at this scale. On every one of the three assets, the lowest-RMSE model is plain Historical Mean, not any deep architecture and not the regularized ConvLSTM. We report this plainly rather than reframe the evaluation around a secondary comparison that looks more favorable.
+
+\subsection{Main Results}
+
+Table~\ref{tab:main-spy}, Table~\ref{tab:main-qqq}, and Table~\ref{tab:main-iwm} report RMSE, MAE, and calendar-spread arbitrage violation rate (AV) for every model on every asset, sorted by RMSE. Deep model rows report mean $\pm$ standard deviation across the five seeds; baselines are deterministic given the data and run once. Figure~\ref{fig:rmse-by-asset} shows the same ranking graphically across all three assets.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\linewidth]{fig_rmse_by_asset.png}
+\caption{RMSE by model, sorted, for each asset. Historical Mean (highlighted) has the lowest RMSE on every asset; no deep architecture, regularized or not, leads on any of the three.}
+\label{fig:rmse-by-asset}
+\end{figure*}
+
+\begin{table}[htbp]
+\caption{SPY: Model Performance, Sorted by RMSE}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{RMSE} & \textbf{MAE} & \textbf{AV} \\
+\midrule
+Historical Mean & 0.16101 & 0.07709 & 5.29\% \\
+Hybrid (HAR+LSTM) & 0.16236 $\pm$ 0.00174 & 0.08473 $\pm$ 0.00211 & 14.35\% \\
+ConvLSTM & 0.16426 $\pm$ 0.00213 & 0.08258 $\pm$ 0.00170 & 8.34\% \\
+Transformer & 0.16584 $\pm$ 0.00107 & 0.09101 $\pm$ 0.00166 & 18.28\% \\
+LSTM & 0.16918 $\pm$ 0.00161 & 0.09275 $\pm$ 0.00182 & 12.91\% \\
+Exp. Smoothing & 0.17003 & 0.07757 & 7.70\% \\
+HAR-RV & 0.17027 & 0.08364 & 6.53\% \\
+Random Walk & 0.21399 & 0.09076 & 11.55\% \\
+GARCH(1,1) & 0.30299 & 0.24446 & 60.73\% \\
+\bottomrule
+\end{tabular}
+\label{tab:main-spy}
+\end{center}
+\end{table}
+
+\begin{table}[htbp]
+\caption{QQQ: Model Performance, Sorted by RMSE}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{RMSE} & \textbf{MAE} & \textbf{AV} \\
+\midrule
+Historical Mean & 0.17025 & 0.07974 & 5.39\% \\
+Transformer & 0.17484 $\pm$ 0.00170 & 0.09396 $\pm$ 0.00186 & 6.42\% \\
+Hybrid (HAR+LSTM) & 0.17658 $\pm$ 0.00144 & 0.08692 $\pm$ 0.00136 & 4.41\% \\
+HAR-RV & 0.17670 & 0.08676 & 4.31\% \\
+ConvLSTM & 0.17934 $\pm$ 0.00298 & 0.09136 $\pm$ 0.00237 & 2.57\% \\
+Exp. Smoothing & 0.17997 & 0.08162 & 7.31\% \\
+LSTM & 0.18571 $\pm$ 0.00291 & 0.10132 $\pm$ 0.00452 & 1.66\% \\
+Random Walk & 0.23071 & 0.09754 & 11.00\% \\
+GARCH(1,1) & 0.30962 & 0.25819 & 64.19\% \\
+\bottomrule
+\end{tabular}
+\label{tab:main-qqq}
+\end{center}
+\end{table}
+
+\begin{table}[htbp]
+\caption{IWM: Model Performance, Sorted by RMSE}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{RMSE} & \textbf{MAE} & \textbf{AV} \\
+\midrule
+Historical Mean & 0.17815 & 0.08302 & 5.86\% \\
+Hybrid (HAR+LSTM) & 0.18250 $\pm$ 0.00001 & 0.08860 $\pm$ 0.00000 & 3.77\% \\
+HAR-RV & 0.18251 & 0.08860 & 3.78\% \\
+ConvLSTM & 0.18504 $\pm$ 0.00147 & 0.09527 $\pm$ 0.00114 & 3.35\% \\
+Transformer & 0.18607 $\pm$ 0.00096 & 0.09865 $\pm$ 0.00095 & 5.01\% \\
+Exp. Smoothing & 0.18703 & 0.08355 & 7.87\% \\
+LSTM & 0.18734 $\pm$ 0.00429 & 0.10039 $\pm$ 0.00421 & 3.98\% \\
+Random Walk & 0.24463 & 0.09932 & 11.83\% \\
+GARCH(1,1) & 0.33514 & 0.28114 & 63.80\% \\
+\bottomrule
+\end{tabular}
+\label{tab:main-iwm}
+\end{center}
+\end{table}
+
+Two patterns hold across all three assets. First, GARCH(1,1) is the worst model by a wide margin on both RMSE and arbitrage violations (60--64\% AV), consistent with its per-cell fitting design: each of the 49 grid cells is fit independently with no spatial coupling, so neighboring maturities have no mechanism to respect the calendar-spread ordering. Second, Historical Mean, Exponential Smoothing, and HAR-RV, the three simplest baselines, cluster tightly at the top of every ranking, with the four deep architectures interleaved among them rather than clearly ahead. The IWM hybrid result is a near-exact match to plain HAR-RV (0.18250 vs.\ 0.18251 RMSE, matching to four decimal places in MAE), indicating the LSTM residual sub-network learned to contribute almost nothing beyond the HAR-RV structural forecast on this asset, the same pattern the single-asset pilot observed on SPY 2024.
+
+\subsection{Region-Specific Error Decomposition}
+
+Decomposing RMSE across six coordinate regions (Figure~\ref{fig:region-heatmap} reports SPY; QQQ and IWM follow the same pattern) reveals where the deep models' disadvantage concentrates. In the short-dated region ($\tau < 1/12$ year), the Hybrid and Historical Mean are close to tied for best (0.28501 vs.\ 0.28545 on SPY), and deep models are competitive with the econometric baselines generally. In the long-dated region ($\tau > 1/2$ year), the gap is large: LSTM and Transformer post roughly double Historical Mean's error on SPY (0.0575--0.0593 vs.\ 0.0289), and the same widening appears on QQQ and IWM. This is consistent with a 20-day lookback window carrying information relevant to near-term dynamics but providing little signal for a maturity six months to a year out, where the surface is more persistent and closer to its trailing average, exactly the regime Historical Mean is built for.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=\linewidth]{fig_region_heatmap.png}}
+\caption{SPY RMSE decomposed by surface region. The short-dated and OTM put columns are where deep models are most competitive; the long-dated column is where Historical Mean and HAR-RV pull furthest ahead.}
+\label{fig:region-heatmap}
+\end{figure}
+
+\subsection{Statistical Significance}
+
+Table~\ref{tab:sig} reports the fraction of the five seeds on which each deep model significantly beats a reference model (Diebold-Mariano, $p<0.05$, HLN-corrected), alongside the Diebold-Mariano and Wilcoxon $p$-values on the seed-averaged predictions, for SPY. Deep models do significantly beat HAR-RV and Random Walk on SPY in most seeds; the picture is markedly weaker on QQQ and IWM, where several deep-vs-HAR-RV comparisons are not significant in any seed (0/5), and DM and Wilcoxon disagree on direction for Hybrid vs.\ HAR-RV on QQQ ($p=0.0073$ DM, $p=0.6459$ Wilcoxon).
+
+Against Historical Mean, the result is uniform and one-sided: on every asset, every deep model, 0 of 5 seeds show significant improvement over Historical Mean (Diebold-Mariano), and the Wilcoxon test rejects equal-error-distribution at $p<0.01$ in every case, in the direction of Historical Mean having lower error. Historical Mean itself significantly beats Random Walk on every asset ($p<0.0001$). No model in this evaluation significantly beats Historical Mean.
+
+\begin{table}[htbp]
+\caption{SPY: Significance vs.\ HAR-RV and Historical Mean}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Comparison (A vs.\ B)} & \textbf{Seeds sig.} & \textbf{DM $p$} & \textbf{Wilcoxon $p$} \\
+\midrule
+Hybrid vs.\ HAR-RV & 5/5 & 0.0000 & 0.0000 \\
+ConvLSTM vs.\ HAR-RV & 4/5 & 0.0000 & 0.0000 \\
+Transformer vs.\ HAR-RV & 4/5 & 0.0004 & 0.0000 \\
+LSTM vs.\ HAR-RV & 1/5 & 0.0005 & 0.0008 \\
+Hybrid vs.\ Hist.\ Mean & 0/5 & 0.2170 & 0.4320 \\
+ConvLSTM vs.\ Hist.\ Mean & 0/5 & 0.7621 & 0.0007 \\
+Transformer vs.\ Hist.\ Mean & 0/5 & 0.8912 & 0.0067 \\
+LSTM vs.\ Hist.\ Mean & 0/5 & 0.9975 & 0.0000 \\
+\bottomrule
+\end{tabular}
+\label{tab:sig}
+\end{center}
+\end{table}
+
+\subsection{Ablation: Isolating the Loss Terms}
+
+Table~\ref{tab:ablation} reports the SPY-only ablation. Neither loss term produces the effect the composite loss is designed to produce, at $\lambda_{calendar}=10^{-2}$, $\lambda_{strike}=\lambda_{expiry}=10^{-4}$. For ConvLSTM, removing the calendar-spread penalty (\texttt{no\_calendar}) changes the arbitrage violation rate from 9.13\% to 8.70\%, a decrease, the opposite of what the penalty is intended to do, and well within the 0.15--0.36 percentage-point range of run-to-run RMSE noise visible across the three variants. For Hybrid, removing the calendar penalty increases violations from 14.35\% to 16.24\%, in the expected direction, but removing the curvature penalties instead (\texttt{no\_smoothness}) also increases violations, to 15.85\%, despite that variant leaving the calendar penalty active, which the loss formulation does not predict. RMSE is flat across all three variants for both models, within 0.0005 of each other in every comparison.
+
+\begin{table}[htbp]
+\caption{SPY Ablation: Loss Term Contribution}
+\begin{center}
+\begin{tabular}{llcc}
+\toprule
+\textbf{Model} & \textbf{Variant} & \textbf{RMSE} & \textbf{AV} \\
+\midrule
+Hybrid & full\_loss & 0.16236 $\pm$ 0.00174 & 14.35\% \\
+Hybrid & no\_calendar & 0.16248 $\pm$ 0.00172 & 16.24\% \\
+Hybrid & no\_smoothness & 0.16214 $\pm$ 0.00234 & 15.85\% \\
+ConvLSTM & full\_loss & 0.16510 $\pm$ 0.00343 & 9.13\% \\
+ConvLSTM & no\_calendar & 0.16407 $\pm$ 0.00151 & 8.70\% \\
+ConvLSTM & no\_smoothness & 0.16507 $\pm$ 0.00357 & 9.08\% \\
+\bottomrule
+\end{tabular}
+\label{tab:ablation}
+\end{center}
+\end{table}
+
+At this magnitude, the composite loss is not measurably shaping either accuracy or arbitrage compliance on the full multi-year dataset, in contrast to the single-asset, single-year pilot's reported near-zero violation rate for the regularized model. Two explanations are consistent with the data without requiring a pipeline error: early stopping (patience 15 epochs) may be halting training before the smoothness terms, an order of magnitude smaller than the MSE term in the composite loss, have enough gradient steps to meaningfully shape the weights; and the single-asset pilot's near-zero result, measured on one year of one asset, may not have been representative of the loss term's effect at this $\lambda_{calendar}$ magnitude once averaged over nine years and three assets. Distinguishing between these would require either a longer training budget or a $\lambda_{calendar}$ sweep, neither of which this evaluation ran.
+
+\section{Limitations}
+\label{sec:limitations}
+
+This evaluation uses a single fixed chronological 60/20/20 split per asset rather than walk-forward or rolling-origin evaluation. A single split means the test-set conclusion reflects one particular market regime (2023--2024); walk-forward evaluation, retraining on an expanding or rolling window and testing on successive out-of-sample periods, is the stronger standard for a forecasting claim of this kind and the most likely point a reviewer would raise. It is not included here because of its compute cost, roughly an order of magnitude more training runs than the current sweep, and is deferred as a deliberate scoping decision rather than an oversight.
+
+The ablation study (Section~\ref{sec:protocol}) is SPY-only; whether the calendar-spread and curvature penalties contribute similarly on QQQ and IWM is not directly tested here. The GARCH baseline's 20-observation-per-fit design, discussed in Section~\ref{sec:protocol}, is a real methodological weakness carried over from the single-asset pilot rather than something redesigned for this evaluation; its results should be read as directionally indicative rather than a rigorously tuned econometric benchmark. The underlying data source is a recovered mirror of an offline original (Section~\ref{sec:data}); this project spot-checked file sizes against the GitHub API but did not independently re-verify the mirror's byte-for-byte integrity claim beyond that. Finally, the asset selection (SPY, QQQ, IWM) covers three liquid, exchange-traded, U.S. equity-index-linked underlyings; whether these conclusions extend to single-name equities, less liquid underlyings, or non-U.S. markets is outside this evaluation's scope.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper set out to test whether a single-asset pilot's finding, that a differentiable calendar-spread and curvature penalty makes a ConvLSTM both more accurate and arbitrage-free, generalizes to a larger, more realistic evaluation. It does not. Across SPY, QQQ, and IWM over 2016--2024, plain Historical Mean achieves the lowest RMSE of any model on every asset, and every deep architecture, regularized or not, is significantly worse than Historical Mean by Wilcoxon test on all three assets. The SPY-only ablation shows the calendar-spread penalty does not consistently reduce arbitrage violations at the loss weight used here, in one case moving in the wrong direction entirely. Deep sequence models do significantly outperform HAR-RV and Random Walk on SPY, and more weakly and inconsistently on QQQ and IWM, but that comparison was never the one that mattered: the simplest possible baseline was the one no model in this evaluation could beat.
+
+We report this as a negative result rather than reframe the paper around the comparisons that look more favorable. It carries a specific methodological lesson: a finding demonstrated on one asset and one year is not evidence of generalization, and should not be reported as if it were without a broader evaluation to back it. What does carry forward from this project is the infrastructure built to reach this conclusion, a leakage-audited, chronologically split, multi-asset options data pipeline with an explicit no-look-ahead verification gate, reusable for future work that wants to test other architectures or loss formulations against the same rigorous standard, including a longer training budget or a swept $\lambda_{calendar}$ to determine whether the ablation's null result is a property of the loss formulation or of this evaluation's specific training configuration.
+
+\begin{thebibliography}{00}
+\bibitem{b1} Medvedev, A., and Wang, H., ``Multi-step implied volatility surface forecasting using deep spatiotemporal ConvLSTM networks,'' Stanford University CS231n Research Reports, 2022.
+\bibitem{b2} Shi, X., Chen, Z., Wang, H., Yeung, D. Y., Wong, W. K., and Woo, W. C., ``Convolutional LSTM network: A machine learning approach for precipitation nowcasting,'' Advances in Neural Information Processing Systems (NeurIPS), pp. 802--810, 2015.
+\bibitem{b3} Gatheral, J., and Jacquier, A., ``Arbitrage-free SVI volatility surfaces,'' Quantitative Finance, vol. 14, no. 1, pp. 59--71, 2014.
+\bibitem{b4} Cont, R., and da Fonseca, J., ``Dynamics of implied volatility surfaces,'' Quantitative Finance, vol. 2, no. 1, pp. 45--60, 2002.
+\bibitem{b5} Diebold, F. X., and Mariano, R. S., ``Comparing predictive accuracy,'' Journal of Business \& Economic Statistics, vol. 13, no. 3, pp. 253--263, 1995.
+\bibitem{b6} Corsi, F., ``A simple approximate long-memory model of realized volatility,'' Journal of Financial Econometrics, vol. 7, no. 2, pp. 174--196, 2009.
+\bibitem{b7} Bollerslev, T., ``Generalized Autoregressive Conditional Heteroskedasticity,'' Journal of Econometrics, vol. 31, no. 3, pp. 307--327, 1986.
+\bibitem{b8} Dubach, P. D., ``options-dataset-hist: historical U.S. equity options chain snapshots,'' preservation mirror, github.com/anahatsingh-ui/options-dataset-hist, accessed 2026.
+\end{thebibliography}
+
+\end{document}

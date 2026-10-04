@@ -173,36 +173,68 @@ def implied_volatility_newton_raphson_vec(
         if not np.any(active):
             break
 
-        price = black_scholes_price_vec(spot, strike, tau, r, q, sigma, is_call)
-        vega = black_scholes_vega_vec(spot, strike, tau, r, q, sigma)
-        diff = price - market_price
+        # Operate only on the still-active subset -- as rows converge/get stuck
+        # and drop out, later iterations do less work (real chains have a long
+        # tail of slow-converging deep-OTM/near-zero-vega rows that otherwise
+        # keep every Black-Scholes call operating over the full original array
+        # for all max_iter iterations).
+        idx = np.where(active)[0]
+        price = black_scholes_price_vec(spot[idx], strike[idx], tau[idx], r[idx], q[idx], sigma[idx], is_call[idx])
+        vega = black_scholes_vega_vec(spot[idx], strike[idx], tau[idx], r[idx], q[idx], sigma[idx])
+        diff = price - market_price[idx]
 
-        newly_converged = active & (np.abs(diff) < tol)
-        result[newly_converged] = sigma[newly_converged]
-        active &= ~newly_converged
+        # Vega-stuck check must come BEFORE the convergence check (matching the
+        # scalar reference's `if abs(vega) < 1e-8: break` before its diff check).
+        # For deep-OTM/very-short-tau contracts, price can underflow to exactly
+        # 0.0 across a wide range of sigma (vega underflows to 0.0 right along
+        # with it) -- checking convergence first would treat "price is
+        # numerically indistinguishable from a near-zero target" as a false
+        # convergence at whatever sigma the loop happened to be at, instead of
+        # correctly recognizing the point is untrustworthy and routing to the
+        # bisection fallback (verified against real deep-OTM contracts).
+        stuck_local = np.abs(vega) < 1e-8
+        converged_local = (~stuck_local) & (np.abs(diff) < tol)
+        result[idx[converged_local]] = sigma[idx[converged_local]]
+        update_local = ~stuck_local & ~converged_local
 
-        # Rows with ~zero vega can't be updated further (matches scalar's `break`);
-        # they fall through to the brentq fallback below.
-        stuck = active & (np.abs(vega) < 1e-8)
-        active &= ~stuck
+        if np.any(update_local):
+            safe_vega = np.where(vega[update_local] == 0, 1e-8, vega[update_local])
+            sigma_next = sigma[idx[update_local]] - diff[update_local] / safe_vega
+            sigma[idx[update_local]] = np.clip(sigma_next, 0.001, 5.0)
 
-        if np.any(active):
-            safe_vega = np.where(vega == 0, 1e-8, vega)
-            sigma_next = sigma - diff / safe_vega
-            sigma_next = np.clip(sigma_next, 0.001, 5.0)
-            sigma = np.where(active, sigma_next, sigma)
+        active[idx[converged_local]] = False
+        active[idx[stuck_local]] = False
 
+    # Fallback for rows Newton-Raphson didn't resolve: vectorized bisection
+    # over all of them at once, instead of a per-row scipy.optimize.brentq
+    # Python loop (empirically ~1,400 rows/day on real SPY chains, each an
+    # individual brentq call -- ~7s/day of pure Python-call overhead that
+    # dominates total processing time; the vectorized version does the same
+    # bisection search as one batched numpy operation per iteration).
     unresolved = valid & np.isnan(result)
-    for i in np.where(unresolved)[0]:
-        try:
-            option_type_i = "call" if is_call[i] else "put"
+    if np.any(unresolved):
+        u = np.where(unresolved)[0]
+        u_spot, u_strike, u_tau = spot[u], strike[u], tau[u]
+        u_r, u_q, u_is_call, u_target = r[u], q[u], is_call[u], market_price[u]
 
-            def objective(s, i=i, option_type_i=option_type_i):
-                return black_scholes_price(spot[i], strike[i], tau[i], r[i], q[i], s, option_type_i) - market_price[i]
+        lo = np.full(len(u), 0.001)
+        hi = np.full(len(u), 5.0)
+        f_lo = black_scholes_price_vec(u_spot, u_strike, u_tau, u_r, u_q, lo, u_is_call) - u_target
+        f_hi = black_scholes_price_vec(u_spot, u_strike, u_tau, u_r, u_q, hi, u_is_call) - u_target
+        # Matches brentq's ValueError-on-no-sign-change case (-> NaN, same as
+        # the original per-row try/except around brentq).
+        no_bracket = np.sign(f_lo) == np.sign(f_hi)
 
-            result[i] = brentq(objective, 0.001, 5.0, xtol=tol)
-        except Exception:
-            result[i] = np.nan
+        for _ in range(60):  # halves [0.001, 5.0] ~60x: precision far below tol
+            mid = (lo + hi) / 2.0
+            f_mid = black_scholes_price_vec(u_spot, u_strike, u_tau, u_r, u_q, mid, u_is_call) - u_target
+            go_right = np.sign(f_mid) == np.sign(f_lo)
+            lo = np.where(go_right, mid, lo)
+            hi = np.where(go_right, hi, mid)
+            f_lo = np.where(go_right, f_mid, f_lo)
+
+        bisected = (lo + hi) / 2.0
+        result[u] = np.where(no_bracket, np.nan, bisected)
 
     return result
 
@@ -274,36 +306,43 @@ def apply_arbitrage_filters(df: pd.DataFrame, volume_filter: bool = True, stats:
             stats["calendar_spread"] = 0
         return filtered
 
-    # 5. Calendar spread check: total variance w = IV^2 * tau must be non-decreasing in tau
-    # Assign each option to its closest moneyness bin
-    filtered["kappa_bin"] = filtered["kappa"].apply(lambda k: GRID_KAPPAS[np.argmin(np.abs(GRID_KAPPAS - k))])
-    filtered["total_variance"] = filtered["impliedVolatility"] ** 2 * filtered["tau"]
+    # 5. Calendar spread check: total variance w = IV^2 * tau must be non-decreasing in tau,
+    # checked independently per (option_type, strike) "calendar" of expiries.
+    #
+    # Implemented as a single forward pass over the whole day sorted once by
+    # (option_type, strike, tau), instead of a Python loop over a pandas
+    # .groupby() (which on a real chain creates 500-1000+ small per-group
+    # DataFrames -- the groupby/sort/slice overhead, not the tiny per-group
+    # loop itself, was the actual cost). Semantics are identical to the
+    # per-group version this replaces (verified against it on real 2024 SPY
+    # data across multiple days: identical set of surviving (strike, expiry,
+    # option_type) triples).
+    n = len(filtered)
+    is_call_arr = (filtered["option_type"].to_numpy() == "call")
+    strike_arr = filtered["strike"].to_numpy()
+    tau_arr = filtered["tau"].to_numpy()
+    tv_arr = (filtered["impliedVolatility"].to_numpy() ** 2) * tau_arr
+    filtered["total_variance"] = tv_arr  # read downstream by training/train.py's preprocessing-metrics loop
 
-    calendar_valid = []
-    # Check calendar spread separately for calls and puts to preserve structure, grouping by strike
-    for (opt_type, strike_val), group in filtered.groupby(["option_type", "strike"]):
-        group = group.sort_values("tau")
-        tv_values = group["total_variance"].values
-        tau_values = group["tau"].values
+    order = np.lexsort((tau_arr, strike_arr, is_call_arr))
+    s_type, s_strike, s_tau, s_tv = is_call_arr[order], strike_arr[order], tau_arr[order], tv_arr[order]
 
-        valid_mask = [True]
-        last_valid_tv = tv_values[0]
+    valid_sorted = np.ones(n, dtype=bool)
+    last_valid_tv = s_tv[0]
+    for i in range(1, n):
+        if s_type[i] != s_type[i - 1] or s_strike[i] != s_strike[i - 1]:
+            last_valid_tv = s_tv[i]  # new (option_type, strike) group -> first row always valid
+            continue
+        same_tau = np.isclose(s_tau[i], s_tau[i - 1])
+        if same_tau or s_tv[i] >= last_valid_tv:
+            if not same_tau:
+                last_valid_tv = s_tv[i]
+        else:
+            valid_sorted[i] = False
 
-        for idx in range(1, len(tv_values)):
-            # Total variance must be non-decreasing in expiry.
-            # If tau is the same (e.g. multiple options at same expiry), they don't form a calendar spread.
-            if np.isclose(tau_values[idx], tau_values[idx-1]) or tv_values[idx] >= last_valid_tv:
-                valid_mask.append(True)
-                if not np.isclose(tau_values[idx], tau_values[idx-1]):
-                    last_valid_tv = tv_values[idx]
-            else:
-                valid_mask.append(False)
-        calendar_valid.append(group[valid_mask])
-
-    if calendar_valid:
-        filtered = pd.concat(calendar_valid, ignore_index=True)
-    else:
-        filtered = pd.DataFrame(columns=filtered.columns)
+    valid_mask = np.empty(n, dtype=bool)
+    valid_mask[order] = valid_sorted
+    filtered = filtered[valid_mask].reset_index(drop=True)
 
     if stats is not None:
         stats["calendar_spread"] = prev_len - len(filtered)

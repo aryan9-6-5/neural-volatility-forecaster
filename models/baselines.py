@@ -98,15 +98,28 @@ class GARCHModel:
     GARCH(1,1) Baseline:
     Fits an independent GARCH(1,1) model per grid cell using the 'arch' package.
     Falls back to Historical Mean if GARCH fitting fails or the library is missing.
+
+    IMPORTANT: 'arch' was not in requirements.txt for most of this project's
+    history, so this silently degraded to HistoricalMean every single time it
+    ran (identical results, to 5 decimal places, in every reported comparison
+    table) -- indistinguishable from a real GARCH fit unless you noticed the
+    duplicate numbers. `predict()` now logs loudly whenever ANY fallback path
+    fires (missing package, or a per-cell fit failure) and records the actual
+    fraction of cells that used a real GARCH fit in `self.last_fit_diagnostics`,
+    so "GARCH ran" is something a results table can prove, not just claim.
     """
     def __init__(self, horizon: int = 1):
         self.horizon = horizon
         self._has_arch = False
+        self.last_fit_diagnostics = {}
         try:
             import arch
             self._has_arch = True
         except ImportError:
-            logger.warning("The 'arch' package is not installed. GARCH model will fall back to Historical Mean.")
+            logger.warning(
+                "The 'arch' package is not installed -- GARCHModel will silently produce "
+                "HistoricalMean output. Add 'arch' to requirements.txt and reinstall to fix this."
+            )
 
     def fit(self, X: np.ndarray, y: np.ndarray):
         pass
@@ -120,14 +133,21 @@ class GARCHModel:
         """
         B, L, _, M, N = X.shape
         predictions = np.zeros((B, self.horizon, M, N))
-        
+
         # If 'arch' package is not available, run Historical Mean fallback
         if not self._has_arch:
+            logger.warning(
+                f"GARCHModel.predict: 'arch' unavailable -- returning HistoricalMean for all "
+                f"{B * M * N} cells. This is NOT a GARCH forecast."
+            )
+            self.last_fit_diagnostics = {"total_cells": B * M * N, "real_garch_fits": 0, "fallback_fits": B * M * N}
             fallback = HistoricalMean(horizon=self.horizon)
             return fallback.predict(X)
-            
+
         from arch import arch_model
-        
+
+        real_fits = 0
+        fallback_fits = 0
         for b in range(B):
             for i in range(M):
                 for j in range(N):
@@ -136,12 +156,12 @@ class GARCHModel:
                         # Rescale to prevent convergence errors
                         scale = 100.0
                         scaled_ts = ts * scale
-                        
+
                         # Fit GARCH(1,1) (constant mean, GARCH(1,1) volatility)
                         # We use quiet mode to avoid spamming the log
                         model = arch_model(scaled_ts, mean="Constant", vol="GARCH", p=1, q=1, dist="normal")
                         res = model.fit(disp="off", show_warning=False)
-                        
+
                         # Forecast h-steps ahead
                         forecasts = res.forecast(horizon=self.horizon, reindex=False)
                         # Extract forecasted conditional volatility
@@ -149,12 +169,22 @@ class GARCHModel:
                         # 'variance' shape is (1, h)
                         cond_var = forecasts.variance.values[0]
                         forecast_iv = np.sqrt(np.clip(cond_var, 1e-6, None)) / scale
-                        
+
                         predictions[b, :, i, j] = forecast_iv
+                        real_fits += 1
                     except Exception as e:
                         # Fallback to mean of the local time series in case of fitting failure
                         predictions[b, :, i, j] = np.mean(ts)
-                        
+                        fallback_fits += 1
+
+        self.last_fit_diagnostics = {
+            "total_cells": B * M * N, "real_garch_fits": real_fits, "fallback_fits": fallback_fits,
+        }
+        if fallback_fits > 0:
+            logger.warning(
+                f"GARCHModel.predict: {fallback_fits}/{B * M * N} cells fell back to a plain mean "
+                f"after a GARCH fit failure (likely non-convergence on a short/degenerate window)."
+            )
         return predictions
 
 

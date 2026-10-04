@@ -123,7 +123,7 @@ def evaluate_regions(y_pred, y_true, masks):
     return results
 
 
-def train_model(config, model_name="convlstm", use_synthetic=False, dataset=None, output_dir="models"):
+def train_model(config, model_name="convlstm", use_synthetic=False, dataset=None, output_dir="models", log_model=True):
     """
     Core function to train PyTorch models and log to MLflow.
 
@@ -132,6 +132,12 @@ def train_model(config, model_name="convlstm", use_synthetic=False, dataset=None
             (default "models", preserving prior behavior). Pass a separate
             directory (e.g. "models/real_data") for experimental runs so they
             never overwrite the production checkpoints saved under "models/".
+        log_model: whether to mlflow.pytorch.log_model() the trained model
+            (default True, preserving prior behavior). Pickling+logging a
+            full model takes ~30-40s; a multi-run sweep (many seeds x many
+            models) needs the metrics/predictions this function already saves
+            to disk, not dozens of redundant pickled model artifacts -- pass
+            False there.
     """
     # 1. Load configuration parameters
     lookback = config["data"]["lookback"]
@@ -304,7 +310,9 @@ def train_model(config, model_name="convlstm", use_synthetic=False, dataset=None
         lambda_calendar=config["training"]["loss"].get("lambda_calendar", 0.0),
         lambda_butterfly=config["training"]["loss"].get("lambda_butterfly", 0.0),
         lambda_residual_mean=config["training"]["loss"].get("lambda_residual_mean", 0.0),
-        grid_taus=GRID_TAUS
+        grid_taus=GRID_TAUS,
+        norm_mean=train_mean,
+        norm_std=train_std
     ).to(device)
     
     optimizer = optim.AdamW(model.parameters(), lr=config["training"]["learning_rate"])
@@ -459,7 +467,8 @@ def train_model(config, model_name="convlstm", use_synthetic=False, dataset=None
         logger.info(f"Saved test predictions to {pred_path}")
         
         # Log Pytorch model checkpoint to MLflow
-        mlflow.pytorch.log_model(best_model, "volatility_surface_forecaster")
+        if log_model:
+            mlflow.pytorch.log_model(best_model, "volatility_surface_forecaster")
         
     return test_y_pred, y_test
 

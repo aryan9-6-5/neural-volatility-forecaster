@@ -61,13 +61,26 @@ def diebold_mariano_test(errors_a: np.ndarray, errors_b: np.ndarray) -> tuple[fl
     return float(dm_stat_corrected), float(p_value)
 
 
-def perform_significance_tests(use_synthetic=True):
+def perform_significance_tests(use_synthetic=True, dataset=None, pred_dir="models/predictions",
+                                checkpoint_dir="models", dl_models=None, config_path="configs/base_config.yaml"):
     """
     Loads model predictions (from disk if available), fits baselines, and
     performs both Wilcoxon signed-rank and Diebold-Mariano tests.
+
+    Args:
+        dataset: optional pre-built (T, 7, 7) surface array. When provided,
+            skips the internal synthetic/raw-directory loading and uses this
+            directly (e.g. for testing against a real research-dataset split
+            with the exact same array train_model/evaluate_all trained on).
+        pred_dir: directory containing "{model_id}_pred.npy"/"_true.npy"
+            (as saved by train_model's output_dir/predictions/ convention).
+        checkpoint_dir: directory containing "checkpoint_{model_id}.pt" for
+            the fallback path when saved predictions aren't found.
+        dl_models: optional {model_id: display_label} dict overriding the
+            default {"lstm":"LSTM","transformer":"Transformer","hybrid":"Hybrid (HAR+LSTM)"}
+            (e.g. to also include "convlstm":"ConvLSTM" for the research sweep).
     """
     # 1. Load config
-    config_path = "configs/base_config.yaml"
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
 
@@ -80,15 +93,16 @@ def perform_significance_tests(use_synthetic=True):
     np.random.seed(seed)
 
     # 2. Get dataset (same split as train.py)
-    raw_dir = config["data"]["raw_dir"]
-    if not os.path.exists(raw_dir) or len(os.listdir(raw_dir)) == 0 or use_synthetic:
-        logger.info("Using synthetic dataset for statistical testing.")
-        dataset, _ = generate_synthetic_dataset(num_days=3000, seed=seed)
-    else:
-        logger.info(f"Loading actual options data from: {raw_dir}")
-        dataset, _ = build_surface_dataset(raw_dir, volume_filter=True)
-        if len(dataset) < (lookback + horizon):
+    if dataset is None:
+        raw_dir = config["data"]["raw_dir"]
+        if not os.path.exists(raw_dir) or len(os.listdir(raw_dir)) == 0 or use_synthetic:
+            logger.info("Using synthetic dataset for statistical testing.")
             dataset, _ = generate_synthetic_dataset(num_days=3000, seed=seed)
+        else:
+            logger.info(f"Loading actual options data from: {raw_dir}")
+            dataset, _ = build_surface_dataset(raw_dir, volume_filter=True)
+            if len(dataset) < (lookback + horizon):
+                dataset, _ = generate_synthetic_dataset(num_days=3000, seed=seed)
 
     # Split
     T = len(dataset)
@@ -123,12 +137,12 @@ def perform_significance_tests(use_synthetic=True):
     }
 
     # 5. Load pre-computed predictions saved by train.py
-    pred_dir = "models/predictions"
-    dl_models = {
-        "lstm":        "LSTM",
-        "transformer": "Transformer",
-        "hybrid":      "Hybrid (HAR+LSTM)",
-    }
+    if dl_models is None:
+        dl_models = {
+            "lstm":        "LSTM",
+            "transformer": "Transformer",
+            "hybrid":      "Hybrid (HAR+LSTM)",
+        }
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -143,7 +157,7 @@ def perform_significance_tests(use_synthetic=True):
             errors[m_label] = se(pred, true)
         else:
             # Fallback: load checkpoint and run inference
-            chk_path = f"models/checkpoint_{m_id}.pt"
+            chk_path = os.path.join(checkpoint_dir, f"checkpoint_{m_id}.pt")
             if os.path.exists(chk_path):
                 try:
                     logger.info(f"Loading checkpoint for {m_label} from {chk_path}...")
