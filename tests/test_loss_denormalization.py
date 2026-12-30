@@ -42,7 +42,8 @@ class TestCalendarPenaltyDenormalization(unittest.TestCase):
     def test_regression_zscored_values_gave_wrong_answer(self):
         # Compliant raw surface whose z-scores are negative: squaring z-scores
         # (the old bug) reverses the ordering and reports a spurious violation.
-        ok = _surface([0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.11])
+        # IV rises towards the mean, so z**2 falls to zero faster than tau grows.
+        ok = _surface([0.05, 0.10, 0.15, 0.20, 0.25, 0.28, 0.30])
         self.assertEqual(self._loss(ok, norm_mean=self.MEAN, norm_std=self.STD), 0.0)
         z = (ok - self.MEAN) / self.STD
         old = SmoothnessRegularizedLoss(lambda_strike=0, lambda_expiry=0, lambda_calendar=1.0)

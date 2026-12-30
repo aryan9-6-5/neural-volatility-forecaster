@@ -1,12 +1,31 @@
 # Smoothness-Regularized Deep Learning for Implied Volatility Surface Forecasting
 
+## The finding: a historical average beat every neural network
+
+On SPY and QQQ option surfaces, with five random seeds per network, the plain historical mean had the lowest overall error. Lower is better.
+
+| Model | SPY RMSE | QQQ RMSE |
+|---|---|---|
+| **Historical mean** | **0.1610** | **0.1703** |
+| Transformer | 0.1658 | 0.1748 |
+| Hybrid (HAR + LSTM) | 0.1624 | 0.1766 |
+| ConvLSTM | 0.1643 | 0.1793 |
+| LSTM | 0.1692 | 0.1857 |
+| Random walk | 0.2140 | 0.2307 |
+
+- The networks clearly beat the random walk (0.214 and 0.231), which is the baseline such work is often judged against. Without the historical mean in the table, they would have looked like a success.
+- In the Diebold-Mariano test, no network was significantly better than the historical mean on either index, in any of the five seeds.
+- The arbitrage-aware loss made little difference: removing the smoothness term changed SPY RMSE from 0.1624 to 0.1621 for the hybrid model.
+
+Full tables: [main results](documentation/results/results_main.md), [significance tests](documentation/results/results_significance.md), [ablation](documentation/results/results_ablation.md).
+
 ## 1. Project Identity
 
 ### One-Line Definition
-> An end-to-end deep learning system that forecasts future implied volatility surfaces from options market data using smoothness-regularized ConvLSTM architectures, evaluated through region-specific error decomposition and served via a production-grade automated pipeline.
+> An end-to-end deep learning system that forecasts future implied volatility surfaces from options market data using smoothness-regularized ConvLSTM architectures, evaluated through region-specific error decomposition and served through an API.
 
 ### Executive Summary
-This project develops a complete machine learning platform for multi-step-ahead forecasting of implied volatility surfaces derived from equity options chain data. Raw options snapshots are continuously collected via automated scripts, cleaned through arbitrage filtering, and interpolated onto standardized log-moneyness and time-to-expiry grids using radial basis function methods to produce discrete surface tensors. These tensors are fed as spatiotemporal sequences into ConvLSTM neural networks trained with a novel composite loss function that combines mean squared error reconstruction with spatial smoothness regularization penalties along both strike and expiry dimensions, ensuring that predicted surfaces maintain the financial consistency properties expected by practitioners. The system is evaluated against five baseline models including naive random walk, historical mean, and GARCH benchmarks using region-specific error metrics decomposed across ATM, OTM, and wing regions of the surface. The complete platform integrates automated data collection, MLflow experiment tracking, FastAPI inference serving, interactive Plotly three-dimensional visualizations, and drift-based automated retraining, constituting a production-ready research system for computational finance applications.
+This project develops a complete machine learning platform for multi-step-ahead forecasting of implied volatility surfaces derived from equity options chain data. Raw options snapshots are continuously collected via automated scripts, cleaned through arbitrage filtering, and interpolated onto standardized log-moneyness and time-to-expiry grids using radial basis function methods to produce discrete surface tensors. These tensors are fed as spatiotemporal sequences into ConvLSTM neural networks trained with a novel composite loss function that combines mean squared error reconstruction with spatial smoothness regularization penalties along both strike and expiry dimensions, which is meant to keep predicted surfaces financially consistent (the ablation found little effect). The system is evaluated against five baseline models including naive random walk, historical mean, and GARCH benchmarks using region-specific error metrics decomposed across ATM, OTM, and wing regions of the surface. The complete platform integrates automated data collection, MLflow experiment tracking, FastAPI inference serving, interactive Plotly three-dimensional visualizations, and drift-based automated retraining.
 
 ---
 
@@ -72,9 +91,9 @@ $$\mathcal{V} = S_0 \sqrt{\tau} \cdot \frac{e^{-d_1^2/2}}{\sqrt{2\pi}}$$
 ---
 
 ## 3. Documentation Navigation
-- [System Design](file:///d:/projects/neural-volatility-forecaster/documentation/System_Design.md): Architecture, software principles, and layer-by-layer details.
-- [ML Pipeline](file:///d:/projects/neural-volatility-forecaster/documentation/ML_Pipeline.md): Data engineering, custom losses, model architectures, and evaluation setups.
-- [Operations](file:///d:/projects/neural-volatility-forecaster/documentation/Operations.md): FastAPI serving, MLOps, drift detection, and the week-by-week roadmap.
+- [System Design](documentation/System_Design.md): Architecture, software principles, and layer-by-layer details.
+- [ML Pipeline](documentation/ML_Pipeline.md): Data engineering, custom losses, model architectures, and evaluation setups.
+- [Operations](documentation/Operations.md): FastAPI serving, MLOps, drift detection, and the week-by-week roadmap.
 
 ---
 
@@ -96,14 +115,14 @@ The core machine learning pipeline, econometric baselines, training scripts, uni
 
 | Component / Layer | Progress | Status | Completed Files |
 |---|---|---|---|
-| **Layer 1: Data Acquisition** | 100% | Complete | [collector.py](file:///d:/projects/neural-volatility-forecaster/data/collector.py), [run_collector.py](file:///d:/projects/neural-volatility-forecaster/data/run_collector.py) |
-| **Layer 2: Data Engineering** | 100% | Complete | [processor.py](file:///d:/projects/neural-volatility-forecaster/data/processor.py), [dataset.py](file:///d:/projects/neural-volatility-forecaster/data/dataset.py) |
-| **Layer 3: Feature Engineering** | 100% | Complete | Sequence builders & normalizers in [dataset.py](file:///d:/projects/neural-volatility-forecaster/data/dataset.py) |
-| **Layer 4: Model Training** | 100% | Complete | [architectures.py](file:///d:/projects/neural-volatility-forecaster/models/architectures.py), [loss.py](file:///d:/projects/neural-volatility-forecaster/models/loss.py) |
-| **Layer 5: Evaluation** | 100% | Complete | [baselines.py](file:///d:/projects/neural-volatility-forecaster/models/baselines.py), [train.py](file:///d:/projects/neural-volatility-forecaster/training/train.py), [test_models.py](file:///d:/projects/neural-volatility-forecaster/tests/test_models.py) |
-| **Layer 6: Visualization** | 100% | Complete | [plotting.py](file:///d:/projects/neural-volatility-forecaster/utils/plotting.py) (Plotly 3D surfaces, residuals heatmaps, cross-sections) |
-| **Layer 7: Serving & Monitoring**| 100% | Complete | [app.py](file:///d:/projects/neural-volatility-forecaster/inference/app.py), [monitor.py](file:///d:/projects/neural-volatility-forecaster/inference/monitor.py) |
-| **Infrastructure & CI/CD** | 100% | Complete | [Dockerfile](file:///d:/projects/neural-volatility-forecaster/Dockerfile), [docker-compose.yaml](file:///d:/projects/neural-volatility-forecaster/docker-compose.yaml), [.github/workflows/ci.yml](file:///d:/projects/neural-volatility-forecaster/.github/workflows/ci.yml) |
+| **Layer 1: Data Acquisition** | 100% | Complete | [collector.py](data/collector.py), [run_collector.py](data/run_collector.py) |
+| **Layer 2: Data Engineering** | 100% | Complete | [processor.py](data/processor.py), [dataset.py](data/dataset.py) |
+| **Layer 3: Feature Engineering** | 100% | Complete | Sequence builders & normalizers in [dataset.py](data/dataset.py) |
+| **Layer 4: Model Training** | 100% | Complete | [architectures.py](models/architectures.py), [loss.py](models/loss.py) |
+| **Layer 5: Evaluation** | 100% | Complete | [baselines.py](models/baselines.py), [train.py](training/train.py), [test_models.py](tests/test_models.py) |
+| **Layer 6: Visualization** | 100% | Complete | [plotting.py](utils/plotting.py) (Plotly 3D surfaces, residuals heatmaps, cross-sections) |
+| **Layer 7: Serving & Monitoring**| 100% | Complete | [app.py](inference/app.py), [monitor.py](inference/monitor.py) |
+| **Infrastructure & CI/CD** | 100% | Complete | [Dockerfile](Dockerfile), [docker-compose.yaml](docker-compose.yaml), [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 
 ### 5.2 Core Platform Capabilities
 
